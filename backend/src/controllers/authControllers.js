@@ -1,4 +1,3 @@
-// backend/src/controllers/authControllers.js
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
@@ -7,7 +6,7 @@ import Task from "../models/Task.js";
 import PendingRegistration from "../models/PendingRegistration.js";
 import { sendMail } from "../utils/mailer.js";
 
-// Password strength policy: tối thiểu 8 ký tự, có chữ hoa, số và ký tự đặc biệt
+// Password strength: >=8, có HOA, số, ký tự đặc biệt
 const isStrongPassword = (pwd) => {
   const s = String(pwd || "");
   if (s.length < 8) return false;
@@ -16,7 +15,6 @@ const isStrongPassword = (pwd) => {
 
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 const isProd = process.env.NODE_ENV === "production";
-// Dev (kể cả IP LAN): dùng SameSite=lax để cookie hoạt động qua HTTP
 const cookieSameSite = isProd ? "none" : "lax";
 
 const COOKIE_OPTIONS = {
@@ -36,10 +34,15 @@ export const registerStart = async (req, res) => {
   try {
     const { name, email, password } = req.body || {};
     if (!name || !email || !password) {
-      return res.status(400).json({ message: "Vui lòng cung cấp tên, email và mật khẩu" });
+      return res
+        .status(400)
+        .json({ message: "Vui lòng cung cấp tên, email và mật khẩu" });
     }
     if (!isStrongPassword(password)) {
-      return res.status(400).json({ message: "Mật khẩu yếu. Yêu cầu tối thiểu 8 ký tự, có chữ hoa, số và ký tự đặc biệt" });
+      return res.status(400).json({
+        message:
+          "Mật khẩu yếu. Yêu cầu tối thiểu 8 ký tự, có chữ hoa, số và ký tự đặc biệt",
+      });
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
@@ -47,9 +50,16 @@ export const registerStart = async (req, res) => {
     if (existing) return res.status(400).json({ message: "Email đã tồn tại" });
 
     const now = new Date();
-    const existingPending = await PendingRegistration.findOne({ email: normalizedEmail });
-    if (existingPending && existingPending.lastSentAt && now - existingPending.lastSentAt < 60 * 1000) {
-      return res.status(429).json({ message: "Vui lòng đợi 60 giây trước khi gửi lại mã" });
+    const existingPending = await PendingRegistration.findOne({
+      email: normalizedEmail,
+    });
+    if (
+      existingPending?.lastSentAt &&
+      now - existingPending.lastSentAt < 60 * 1000
+    ) {
+      return res
+        .status(429)
+        .json({ message: "Vui lòng đợi 60 giây trước khi gửi lại mã" });
     }
 
     const passwordHash = await bcrypt.hash(String(password), 10);
@@ -97,25 +107,69 @@ export const registerStart = async (req, res) => {
 export const registerVerify = async (req, res) => {
   try {
     const { email, code } = req.body || {};
-    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const normalizedEmail = String(email || "")
+      .trim()
+      .toLowerCase();
     const safeCode = String(code || "").trim();
-    if (!normalizedEmail || !safeCode) return res.status(400).json({ message: "Thiếu email hoặc mã" });
 
-    const pending = await PendingRegistration.findOne({ email: normalizedEmail });
-    if (!pending) return res.status(400).json({ message: "Không tìm thấy yêu cầu đăng ký" });
-    if (pending.expiresAt < new Date()) return res.status(400).json({ message: "Mã đã hết hạn" });
-    if (pending.attempts >= 5) return res.status(429).json({ message: "Quá số lần thử, vui lòng gửi lại mã", attemptsRemaining: 0 });
+    if (!normalizedEmail || !safeCode) {
+      return res.status(400).json({ message: "Thiếu email hoặc mã" });
+    }
+    // Quan trọng: đúng 6 chữ số để không rơi số 0 đầu
+    if (!/^\d{6}$/.test(safeCode)) {
+      return res.status(400).json({ message: "Mã phải gồm 6 chữ số" });
+    }
+
+    const pending = await PendingRegistration.findOne({
+      email: normalizedEmail,
+    });
+    if (!pending)
+      return res
+        .status(400)
+        .json({ message: "Không tìm thấy yêu cầu đăng ký" });
+    if (pending.expiresAt < new Date())
+      return res.status(400).json({ message: "Mã đã hết hạn" });
+    if (pending.attempts >= 5) {
+      return res
+        .status(429)
+        .json({
+          message: "Quá số lần thử, vui lòng gửi lại mã",
+          attemptsRemaining: 0,
+        });
+    }
 
     const codeHash = crypto.createHash("sha256").update(safeCode).digest("hex");
     if (pending.codeHash !== codeHash) {
       pending.attempts += 1;
       await pending.save();
-      return res.status(400).json({ message: "Mã không chính xác", attemptsRemaining: Math.max(0, 5 - pending.attempts) });
+      return res.status(400).json({
+        message: "Mã không chính xác",
+        attemptsRemaining: Math.max(0, 5 - pending.attempts),
+      });
     }
 
-    const user = await User.create({ name: pending.name, email: normalizedEmail, password: pending.passwordHash });
+    // Tạo user – xử lý race E11000 (email đã đăng ký)
+    let user;
+    try {
+      user = await User.create({
+        name: pending.name,
+        email: normalizedEmail,
+        password: pending.passwordHash,
+      });
+    } catch (e) {
+      if (e?.code === 11000) {
+        await PendingRegistration.deleteOne({ _id: pending._id });
+        return res
+          .status(409)
+          .json({ message: "Email đã được đăng ký trước đó" });
+      }
+      throw e;
+    }
+
     await PendingRegistration.deleteOne({ _id: pending._id });
-    return res.status(201).json({ message: "Đăng ký thành công", userId: user._id });
+    return res
+      .status(201)
+      .json({ message: "Đăng ký thành công", userId: user._id });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Lỗi hệ thống" });
@@ -125,14 +179,25 @@ export const registerVerify = async (req, res) => {
 export const registerResend = async (req, res) => {
   try {
     const { email } = req.body || {};
-    const normalizedEmail = String(email || "").trim().toLowerCase();
-    if (!normalizedEmail) return res.status(400).json({ message: "Thiếu email" });
+    const normalizedEmail = String(email || "")
+      .trim()
+      .toLowerCase();
+    if (!normalizedEmail)
+      return res.status(400).json({ message: "Thiếu email" });
 
-    const pending = await PendingRegistration.findOne({ email: normalizedEmail });
-    if (!pending) return res.status(400).json({ message: "Không tìm thấy yêu cầu đăng ký" });
+    const pending = await PendingRegistration.findOne({
+      email: normalizedEmail,
+    });
+    if (!pending)
+      return res
+        .status(400)
+        .json({ message: "Không tìm thấy yêu cầu đăng ký" });
+
     const now = new Date();
     if (pending.lastSentAt && now - pending.lastSentAt < 60 * 1000) {
-      return res.status(429).json({ message: "Vui lòng đợi 60 giây trước khi gửi lại mã" });
+      return res
+        .status(429)
+        .json({ message: "Vui lòng đợi 60 giây trước khi gửi lại mã" });
     }
 
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
@@ -169,16 +234,20 @@ export const registerResend = async (req, res) => {
 export const login = async (req, res) => {
   try {
     const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ message: "Thiếu thông tin đăng nhập" });
+    if (!email || !password)
+      return res.status(400).json({ message: "Thiếu thông tin đăng nhập" });
 
     const normalizedEmail = String(email).trim().toLowerCase();
     const user = await User.findOne({ email: normalizedEmail });
-    if (!user) return res.status(400).json({ message: "Tài khoản không tồn tại" });
+    if (!user)
+      return res.status(400).json({ message: "Tài khoản không tồn tại" });
 
     const valid = await bcrypt.compare(String(password), user.password);
     if (!valid) return res.status(401).json({ message: "Sai mật khẩu" });
 
-    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "1d" });
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, {
+      expiresIn: "1d",
+    });
     res.cookie("token", token, COOKIE_OPTIONS);
 
     try {
@@ -228,7 +297,9 @@ export const logout = (req, res) => {
 export const forgotPassword = async (req, res) => {
   try {
     const { email } = req.body || {};
-    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const normalizedEmail = String(email || "")
+      .trim()
+      .toLowerCase();
     if (!normalizedEmail) {
       return res.status(400).json({ message: "Vui lòng nhập email" });
     }
@@ -236,11 +307,18 @@ export const forgotPassword = async (req, res) => {
     const user = await User.findOne({ email: normalizedEmail });
     // Trả lời giống nhau để tránh lộ diện email
     if (!user) {
-      return res.status(200).json({ message: "Nếu email tồn tại, chúng tôi đã gửi hướng dẫn đặt lại." });
+      return res
+        .status(200)
+        .json({
+          message: "Nếu email tồn tại, chúng tôi đã gửi hướng dẫn đặt lại.",
+        });
     }
 
     const rawToken = crypto.randomBytes(32).toString("hex");
-    const hashedToken = crypto.createHash("sha256").update(rawToken).digest("hex");
+    const hashedToken = crypto
+      .createHash("sha256")
+      .update(rawToken)
+      .digest("hex");
     const expires = new Date(Date.now() + 15 * 60 * 1000);
 
     user.resetPasswordToken = hashedToken;
@@ -254,9 +332,9 @@ export const forgotPassword = async (req, res) => {
         to: normalizedEmail,
         subject: "Đặt lại mật khẩu ToDoX",
         text: `Bạn đã yêu cầu đặt lại mật khẩu. Nhấn vào liên kết sau (hết hạn sau 15 phút): ${resetUrl}`,
-        html: `<!doctype html><html><head><meta charset=\"UTF-8\"/></head><body>
+        html: `<!doctype html><html><head><meta charset="UTF-8"/></head><body>
                <p>Bạn đã yêu cầu đặt lại mật khẩu.</p>
-               <p><a href=\"${resetUrl}\">Bấm vào đây để đặt lại</a> (hết hạn sau 15 phút).</p>
+               <p><a href="${resetUrl}">Bấm vào đây để đặt lại</a> (hết hạn sau 15 phút).</p>
                <p>Nếu bạn không thực hiện yêu cầu này, vui lòng bỏ qua email.</p>
                </body></html>`,
       });
@@ -265,7 +343,11 @@ export const forgotPassword = async (req, res) => {
       // vẫn trả 200 để tránh lộ diện email
     }
 
-    return res.status(200).json({ message: "Nếu email tồn tại, chúng tôi đã gửi hướng dẫn đặt lại." });
+    return res
+      .status(200)
+      .json({
+        message: "Nếu email tồn tại, chúng tôi đã gửi hướng dẫn đặt lại.",
+      });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Lỗi hệ thống" });
@@ -279,10 +361,16 @@ export const resetPassword = async (req, res) => {
       return res.status(400).json({ message: "Thiếu token hoặc mật khẩu mới" });
     }
     if (!isStrongPassword(password)) {
-      return res.status(400).json({ message: "Mật khẩu yếu. Yêu cầu tối thiểu 8 ký tự, có chữ hoa, số và ký tự đặc biệt" });
+      return res.status(400).json({
+        message:
+          "Mật khẩu yếu. Yêu cầu tối thiểu 8 ký tự, có chữ hoa, số và ký tự đặc biệt",
+      });
     }
 
-    const hashedToken = crypto.createHash("sha256").update(String(token)).digest("hex");
+    const hashedToken = crypto
+      .createHash("sha256")
+      .update(String(token))
+      .digest("hex");
 
     const user = await User.findOne({
       resetPasswordToken: hashedToken,
@@ -290,7 +378,9 @@ export const resetPassword = async (req, res) => {
     });
 
     if (!user) {
-      return res.status(400).json({ message: "Token không hợp lệ hoặc đã hết hạn" });
+      return res
+        .status(400)
+        .json({ message: "Token không hợp lệ hoặc đã hết hạn" });
     }
 
     user.password = await bcrypt.hash(String(password), 10);
@@ -298,17 +388,21 @@ export const resetPassword = async (req, res) => {
     user.resetPasswordExpires = null;
     await user.save();
 
-    return res.status(200).json({ message: "Đặt lại mật khẩu thành công. Vui lòng đăng nhập." });
+    return res
+      .status(200)
+      .json({ message: "Đặt lại mật khẩu thành công. Vui lòng đăng nhập." });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Lỗi hệ thống" });
   }
 };
 
-// ========== Tiện ích: kiểm tra tồn tại email (phục vụ UI) ==========
+// ========== Tiện ích: kiểm tra tồn tại email ==========
 export const checkEmail = async (req, res) => {
   try {
-    const normalizedEmail = String(req.body?.email || "").trim().toLowerCase();
+    const normalizedEmail = String(req.body?.email || "")
+      .trim()
+      .toLowerCase();
     if (!normalizedEmail) {
       return res.status(400).json({ message: "Thiếu email" });
     }
@@ -318,4 +412,3 @@ export const checkEmail = async (req, res) => {
     return res.status(500).json({ message: "Lỗi hệ thống" });
   }
 };
-

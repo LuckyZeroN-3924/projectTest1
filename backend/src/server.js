@@ -20,91 +20,70 @@ import eventsRoute from "./routes/eventsRouters.js";
 import { connectDB } from "./config/db.js";
 
 const app = express();
-// Proper dirname resolution for ES modules
+
+// ===== Paths / env =====
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = process.env.PORT || 5001;
 const isProd = process.env.NODE_ENV === "production";
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
-// In development over LAN/IP, set SameSite=lax to avoid browsers rejecting non-secure None cookies
+const API_URL = process.env.API_URL || `http://localhost:${PORT}`;
 const cookieSameSite = isProd ? "none" : "lax";
 
-// Trust proxy (needed when behind reverse proxies for secure cookies)
+// QUAN TRỌNG: sau reverse proxy (Render/Cloudflare) để lấy đúng req.ip + set cookie secure
 app.set("trust proxy", 1);
 
 // ===== Middlewares (order matters) =====
-app.use(express.json()); // parse JSON body (must be before xss)
-app.use(xss()); // sanitize input to mitigate XSS
-
-// protect against NoSQL injection - replace dangerous chars with '_'
+app.use(express.json());
+app.use(xss());
 app.use(
   mongoSanitize({
-    replaceWith: "_", // replaces $ and . with '_' in keys
+    replaceWith: "_",
   })
 );
+app.use(cookieParser());
 
-app.use(cookieParser()); // parse cookies (required by csurf)
-
-// Helmet: stricter CSP in production (avoid 'unsafe-inline' in prod)
+// Helmet + CSP (nên để gọn, chỉ whitelists cần thiết)
 app.use(
   helmet({
     contentSecurityPolicy: {
-      directives: isProd
-        ? {
-            defaultSrc: ["'self'"],
-            scriptSrc: ["'self'"],
-            // Allow inline styles in production to avoid breaking UI libraries (e.g., toasts)
-            styleSrc: ["'self'", "'unsafe-inline'"],
-            imgSrc: ["'self'", "data:"],
-            connectSrc: [
-              "'self'",
-              process.env.FRONTEND_URL || "http://localhost:5173",
-              process.env.API_URL || "http://localhost:5001",
-            ],
-          }
-        : {
-            defaultSrc: ["'self'"],
-            scriptSrc: ["'self'"],
-            styleSrc: ["'self'", "'unsafe-inline'"],
-            imgSrc: ["'self'", "data:"],
-            connectSrc: [
-              "'self'",
-              process.env.FRONTEND_URL || "http://localhost:5173",
-              process.env.API_URL || "http://localhost:5001",
-            ],
-          },
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"], // tránh vỡ UI lib
+        imgSrc: ["'self'", "data:"],
+        connectSrc: ["'self'", FRONTEND_URL, API_URL],
+      },
     },
     hsts: isProd
-      ? {
-          maxAge: 31536000,
-          includeSubDomains: true,
-          preload: true,
-        }
+      ? { maxAge: 31536000, includeSubDomains: true, preload: true }
       : false,
   })
 );
 
-// CORS: allow frontend origin from env and allow cookies
-app.use(
-  cors({
-    origin: FRONTEND_URL,
-    credentials: true,
-  })
-);
+// CORS cho đúng origin + cookie + headers/methods cần thiết
+const corsOptions = {
+  origin: FRONTEND_URL,
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "X-XSRF-TOKEN", "Authorization"],
+};
+app.use(cors(corsOptions));
+// Đáp ứng preflight sớm để không bị đếm rate-limit/CSRF
+app.options("*", cors(corsOptions));
 
-// Rate limiting is handled in authRouters.js per endpoint
-
-// CSRF setup: cookie-based token (client-readable XSRF cookie)
+// === CSRF (cookie-based) ===
+// Cookie XSRF phải đọc được ở FE => httpOnly:false
 const csrfProtection = csurf({
   cookie: {
-    httpOnly: false, // client JS may read this cookie
+    httpOnly: false,
     sameSite: cookieSameSite,
-    secure: isProd, // secure only in production (HTTPS)
+    secure: isProd, // cần HTTPS ở production
   },
 });
 
-// Expose a token route that runs csrfProtection to generate token
+// Cấp token (FE gọi trước khi POST/PUT/DELETE)
 app.get("/api/auth/csrf-token", csrfProtection, (req, res) => {
   const token = req.csrfToken();
   res.cookie("XSRF-TOKEN", token, {
@@ -115,7 +94,7 @@ app.get("/api/auth/csrf-token", csrfProtection, (req, res) => {
   res.json({ csrfToken: token });
 });
 
-// Apply CSRF protection only for state-changing requests under /api
+// Áp CSRF cho các request đổi trạng thái dưới /api
 app.use("/api", (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
   return csrfProtection(req, res, next);
@@ -128,46 +107,42 @@ app.use("/api/projects", projectRoute);
 app.use("/api/pomodoro", pomodoroRoute);
 app.use("/api/events", eventsRoute);
 
-// ===== Serve frontend (also in dev if dist exists) =====
+// ===== Serve frontend (prod hoặc có dist) =====
 const distPath = path.join(__dirname, "../../frontend/dist");
 const hasDist = fs.existsSync(distPath);
 if (isProd || hasDist) {
   app.use(express.static(distPath));
-  app.get("*", (req, res) => {
+  app.get("*", (_req, res) => {
     res.sendFile(path.join(distPath, "index.html"));
   });
 }
 
-// ===== CSRF and generic error handlers (after routes) =====
-app.use((err, req, res, next) => {
+// ===== Error handlers =====
+app.use((err, _req, res, next) => {
   if (err && err.code === "EBADCSRFTOKEN") {
     return res.status(403).json({ message: "CSRF token không hợp lệ" });
   }
   return next(err);
 });
 
-// Optional generic error logger/response
-app.use((err, req, res, next) => {
+app.use((err, _req, res, _next) => {
   console.error(err);
   if (!res.headersSent) {
-    res.status(err.status || 500).json({ message: err.message || "Lỗi server" });
+    res
+      .status(err.status || 500)
+      .json({ message: err.message || "Lỗi server" });
   }
 });
 
-// ===== Start server after DB connection =====
+// ===== Start =====
 connectDB()
   .then(() => {
     app.listen(PORT, () => {
       console.log(`✅ Server đang chạy tại cổng ${PORT}`);
+      console.log(`FRONTEND_URL: ${FRONTEND_URL}`);
     });
   })
   .catch((err) => {
     console.error("Kết nối DB thất bại:", err);
     process.exit(1);
   });
-
-
-
-
-
-

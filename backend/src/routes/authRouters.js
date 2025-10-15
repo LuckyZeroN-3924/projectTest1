@@ -1,48 +1,66 @@
 ﻿import express from "express";
-import { registerStart, registerVerify, registerResend, login, profile, logout, forgotPassword, resetPassword, checkEmail } from "../controllers/authControllers.js";
 import rateLimit from "express-rate-limit";
-import { requireAuth } from "../middleware/auth.js";
+import {
+  registerStart,
+  registerVerify,
+  registerResend,
+  login,
+  profile,
+  logout,
+  forgotPassword,
+  resetPassword,
+  checkEmail,
+} from "../controllers/authControllers.js";
 
 const router = express.Router();
 
-// Gi?i h?n brute force login/register
+// --- Rate limits (tách theo use-case) ---
+const keyByIp = (req) => req.ip;
+const keyByEmail = (req) => req.body?.email || req.query?.email || req.ip;
+
+// Bỏ qua OPTIONS để preflight không bị đếm
+const skipIfSafe = (req) => req.method === "OPTIONS";
+const wrap = (limiter) => (req, res, next) =>
+  skipIfSafe(req) ? next() : limiter(req, res, next);
+
 const loginLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000, // 10 ph�t
-  max: 5,
+  windowMs: 60 * 1000,
+  max: 8,
+  keyGenerator: keyByIp,
   standardHeaders: true,
   legacyHeaders: false,
-  handler: (req, res) => {
-    return res.status(429).json({
-      message: "Qu� nhi?u l?n dang nh?p th?t b?i, th? l?i sau!",
-    });
-  },
 });
 
-const registerLimiter = rateLimit({
+const resendOtpLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 3,
+  keyGenerator: keyByEmail, // theo email: tránh NAT IP chung
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const verifyOtpLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
-  max: 5,
+  max: 20,
+  keyGenerator: keyByEmail,
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-// Gi?i h?n forgot password d? tr�nh l?m d?ng
-const forgotLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-});
+// --- Routes ---
+// /api/auth/csrf-token đã khai ở server.js (không khai trùng ở đây)
 
-// Registration with verification code
-router.post("/register/start", registerLimiter, registerStart);
-router.post("/register/verify", registerLimiter, registerVerify);
-router.post("/register/resend", registerLimiter, registerResend);
-router.post("/check-email", registerLimiter, checkEmail);
+router.post("/register/start", wrap(resendOtpLimiter), registerStart);
+router.post("/register/verify-otp", wrap(verifyOtpLimiter), registerVerify);
+router.post("/register/resend-otp", wrap(resendOtpLimiter), registerResend);
 
-router.post("/login", loginLimiter, login);
-router.get("/profile", requireAuth, profile);
+router.post("/login", wrap(loginLimiter), login);
+router.get("/profile", profile);
 router.post("/logout", logout);
-router.post("/forgot", forgotLimiter, forgotPassword);
-router.post("/reset", resetPassword);
+
+router.post("/forgot-password", wrap(resendOtpLimiter), forgotPassword);
+router.post("/reset-password", resetPassword);
+
+router.post("/check-email", checkEmail);
 
 export default router;
